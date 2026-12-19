@@ -94,6 +94,8 @@ opts: Options = .{},
 
 /// if we should redraw the entire screen on the next render
 refresh: bool = false,
+/// The previous frame marked cells covered by scaled text.
+scaled_coverage: bool = false,
 /// caps.kitty_graphics as of the last render. Placeholder cells draw
 /// differently once graphics turn up, so render redraws everything then.
 rendered_graphics: bool = false,
@@ -605,6 +607,28 @@ pub fn setTerminalVersion(self: *Vaxis, identity: []const u8) void {
 
 /// draws the screen to the terminal
 pub fn render(self: *Vaxis, tty: *std.Io.Writer) !void {
+    return self.renderFrame(tty, null);
+}
+
+pub const Damage = struct { x: u16, y: u16, width: u16, height: u16 };
+
+/// Compare only the supplied rectangles on an alternate-screen text grid.
+/// The caller must include every change since the preceding render, including
+/// both footprints of wide glyphs. Use render for scrolling, links, images
+/// or scaled text. Empty damage permits cursor-only updates.
+pub fn renderDamaged(self: *Vaxis, tty: *std.Io.Writer, damage: []const Damage) !void {
+    if (self.refresh or self.scaled_coverage or !self.state.alt_screen or self.caps.kitty_graphics != self.rendered_graphics)
+        return self.render(tty);
+    for (damage) |d| {
+        if (d.width == 0 or d.height == 0 or @as(u32, d.x) + d.width > self.screen.width or
+            @as(u32, d.y) + d.height > self.screen.height) return self.render(tty);
+    }
+    return self.renderFrame(tty, damage);
+}
+
+// Specialize at compile time so ordinary renders keep their original loop.
+fn renderFrame(self: *Vaxis, tty: *std.Io.Writer, damage: anytype) !void {
+    const bounded = @TypeOf(damage) != @TypeOf(null);
     defer self.refresh = false;
     errdefer self.screen_last.row_hashes_known = false;
     if (self.caps.kitty_graphics != self.rendered_graphics) {
@@ -682,12 +706,13 @@ pub fn render(self: *Vaxis, tty: *std.Io.Writer) !void {
         }
     };
 
-    // Reset skip flag on all last_screen cells
-    for (self.screen_last.buf) |*last_cell| {
-        last_cell.skip = false;
+    // Clear the entire old footprint before comparing ordinary text.
+    if (self.scaled_coverage) {
+        for (self.screen_last.buf) |*last_cell| last_cell.skip = false;
+        self.scaled_coverage = false;
     }
 
-    if (self.refresh or !self.state.alt_screen) {
+    if (bounded or self.refresh or !self.state.alt_screen) {
         self.screen_last.row_hashes_known = false;
     } else {
         if (self.findScroll()) |shift| {
@@ -709,7 +734,38 @@ pub fn render(self: *Vaxis, tty: *std.Io.Writer) !void {
     }
 
     var i: usize = 0;
+    var right: u16 = 0;
     while (i < self.screen.buf.len) {
+        if (bounded) {
+            if (col >= self.screen.width) {
+                row += 1;
+                col = 0;
+            }
+            if (col == 0) {
+                // Merge overlapping or disjoint rectangles into one span.
+                // Include any gap so we never compare a cell twice.
+                var left = self.screen.width;
+                right = 0;
+                for (damage) |d| {
+                    if (row < d.y or row >= d.y + d.height) continue;
+                    left = @min(left, d.x);
+                    right = @max(right, d.x + d.width);
+                }
+                // The rectangle may begin inside an unchanged wide glyph.
+                // Its trailing cells have no independent screen contents.
+                if (left < self.screen.width) {
+                    while (left > 0 and self.screen_last.buf[i + left].skipped) left -= 1;
+                }
+                reposition = true;
+                i += left;
+                col = left;
+            }
+            if (col >= right) {
+                i += self.screen.width - col;
+                col = self.screen.width;
+                continue;
+            }
+        }
         const cell = &self.screen.buf[i];
         const w: u16 = blk: {
             if (cell.char.width != 0) break :blk cell.char.width;
@@ -745,6 +801,7 @@ pub fn render(self: *Vaxis, tty: *std.Io.Writer) !void {
         // Scaled text covers the cells below and right of it. Mark them
         // every frame, also when this cell is unchanged.
         if (scaled and cell.scale.scale > 1 and !last.skip) {
+            self.scaled_coverage = true;
             for (0..cell.scale.scale) |covered_row| {
                 for (0..cell.scale.scale * w) |covered_col| {
                     if (covered_row == 0 and covered_col == 0) continue;
@@ -4561,4 +4618,336 @@ test "pushTitle and popTitle: save and restore the window title" {
     try vx.resetState(&counting.writer);
     try std.testing.expectEqual(1, counting.drains);
     try std.testing.expectEqual(3, std.mem.count(u8, writer.written(), "\x1b[23;2t"));
+}
+test "renderDamaged: matches normal render across updates and a later scroll" {
+    const alloc = std.testing.allocator;
+    var env_map = try std.testing.environ.createMap(alloc);
+    defer env_map.deinit();
+    var full = try Vaxis.init(std.testing.io, alloc, &env_map, .{});
+    var damaged = try Vaxis.init(std.testing.io, alloc, &env_map, .{});
+    var full_writer: std.Io.Writer.Allocating = .init(alloc);
+    defer full_writer.deinit();
+    defer full.deinit(alloc, &full_writer.writer);
+    var damaged_writer: std.Io.Writer.Allocating = .init(alloc);
+    defer damaged_writer.deinit();
+    defer damaged.deinit(alloc, &damaged_writer.writer);
+
+    full.state.alt_screen = true;
+    damaged.state.alt_screen = true;
+    try full.resize(alloc, &full_writer.writer, .{ .rows = 8, .cols = 8, .x_pixel = 0, .y_pixel = 0 });
+    try damaged.resize(alloc, &damaged_writer.writer, .{ .rows = 8, .cols = 8, .x_pixel = 0, .y_pixel = 0 });
+    var full_term: TestTerminal = .init(8, 8);
+    var damaged_term: TestTerminal = .init(8, 8);
+
+    const initial = [_][]const u8{ "head", "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "foot" };
+    writeRows(&full, &initial);
+    writeRows(&damaged, &initial);
+    try full.render(&full_writer.writer);
+    try damaged.render(&damaged_writer.writer);
+    try full_term.apply(full_writer.written());
+    try damaged_term.apply(damaged_writer.written());
+    try full_term.expectRows(&initial);
+    try damaged_term.expectRows(&initial);
+    full_writer.clearRetainingCapacity();
+    damaged_writer.clearRetainingCapacity();
+
+    const next = [_][]const u8{ "head", "alpha", "Xravo", "charlie", "deXta", "echo", "foxtrot", "foot" };
+    writeRows(&full, &next);
+    writeRows(&damaged, &next);
+    try full.render(&full_writer.writer);
+    try damaged.renderDamaged(&damaged_writer.writer, &.{
+        .{ .x = 0, .y = 2, .width = 1, .height = 1 },
+        .{ .x = 2, .y = 4, .width = 1, .height = 1 },
+    });
+    try std.testing.expectEqualStrings(full_writer.written(), damaged_writer.written());
+    try full_term.apply(full_writer.written());
+    try damaged_term.apply(damaged_writer.written());
+    try full_term.expectRows(&next);
+    try damaged_term.expectRows(&next);
+    full_writer.clearRetainingCapacity();
+    damaged_writer.clearRetainingCapacity();
+
+    const scrolled = [_][]const u8{ "head", "Xravo", "charlie", "deXta", "echo", "foxtrot", "golf", "foot" };
+    writeRows(&full, &scrolled);
+    writeRows(&damaged, &scrolled);
+    try full.render(&full_writer.writer);
+    try damaged.render(&damaged_writer.writer);
+    try std.testing.expectEqualStrings(full_writer.written(), damaged_writer.written());
+    try std.testing.expect(std.mem.indexOf(u8, damaged_writer.written(), "\x1b[2;7r\x1b[1S") != null);
+    try std.testing.expect(std.mem.indexOf(u8, damaged_writer.written(), "charlie") == null);
+    try full_term.apply(full_writer.written());
+    try damaged_term.apply(damaged_writer.written());
+    try full_term.expectRows(&scrolled);
+    try damaged_term.expectRows(&scrolled);
+}
+
+test "renderDamaged: accepts nonzero, unordered and overlapping damage" {
+    const alloc = std.testing.allocator;
+    var env_map = try std.testing.environ.createMap(alloc);
+    defer env_map.deinit();
+    var full = try Vaxis.init(std.testing.io, alloc, &env_map, .{});
+    var damaged = try Vaxis.init(std.testing.io, alloc, &env_map, .{});
+    var full_writer: std.Io.Writer.Allocating = .init(alloc);
+    defer full_writer.deinit();
+    defer full.deinit(alloc, &full_writer.writer);
+    var damaged_writer: std.Io.Writer.Allocating = .init(alloc);
+    defer damaged_writer.deinit();
+    defer damaged.deinit(alloc, &damaged_writer.writer);
+
+    full.state.alt_screen = true;
+    damaged.state.alt_screen = true;
+    try full.resize(alloc, &full_writer.writer, .{ .rows = 6, .cols = 10, .x_pixel = 0, .y_pixel = 0 });
+    try damaged.resize(alloc, &damaged_writer.writer, .{ .rows = 6, .cols = 10, .x_pixel = 0, .y_pixel = 0 });
+    var full_term: TestTerminal = .init(10, 6);
+    var damaged_term: TestTerminal = .init(10, 6);
+
+    const initial = [_][]const u8{
+        "0123456789",
+        "abcdefghij",
+        "klmnopqrst",
+        "uvwxyzABCD",
+        "EFGHIJKLMN",
+        "OPQRSTUVWX",
+    };
+    writeRows(&full, &initial);
+    writeRows(&damaged, &initial);
+    try full.render(&full_writer.writer);
+    try damaged.render(&damaged_writer.writer);
+    try full_term.apply(full_writer.written());
+    try damaged_term.apply(damaged_writer.written());
+    full_writer.clearRetainingCapacity();
+    damaged_writer.clearRetainingCapacity();
+
+    const updated = [_][]const u8{
+        "0123456789",
+        "abcABfChij",
+        "klmnopqrst",
+        "uvDwxyzECD",
+        "EFGHIJKLMN",
+        "OPQRSTUVWX",
+    };
+    writeRows(&full, &updated);
+    writeRows(&damaged, &updated);
+    try full.render(&full_writer.writer);
+    try damaged.renderDamaged(&damaged_writer.writer, &.{
+        .{ .x = 6, .y = 1, .width = 2, .height = 1 },
+        .{ .x = 1, .y = 0, .width = 4, .height = 5 },
+        .{ .x = 3, .y = 1, .width = 4, .height = 1 },
+        .{ .x = 2, .y = 3, .width = 6, .height = 1 },
+    });
+    try std.testing.expectEqualStrings(full_writer.written(), damaged_writer.written());
+    try std.testing.expect(std.mem.indexOf(u8, damaged_writer.written(), "\x1b[2;4H") != null);
+    try full_term.apply(full_writer.written());
+    try damaged_term.apply(damaged_writer.written());
+    try full_term.expectRows(&updated);
+    try damaged_term.expectRows(&updated);
+}
+
+test "renderDamaged: redraws both cells of old and new wide glyphs" {
+    const alloc = std.testing.allocator;
+    var env_map = try std.testing.environ.createMap(alloc);
+    defer env_map.deinit();
+    var full = try Vaxis.init(std.testing.io, alloc, &env_map, .{});
+    var damaged = try Vaxis.init(std.testing.io, alloc, &env_map, .{});
+    var full_writer: std.Io.Writer.Allocating = .init(alloc);
+    defer full_writer.deinit();
+    defer full.deinit(alloc, &full_writer.writer);
+    var damaged_writer: std.Io.Writer.Allocating = .init(alloc);
+    defer damaged_writer.deinit();
+    defer damaged.deinit(alloc, &damaged_writer.writer);
+
+    full.state.alt_screen = true;
+    damaged.state.alt_screen = true;
+    try full.resize(alloc, &full_writer.writer, .{ .rows = 4, .cols = 8, .x_pixel = 0, .y_pixel = 0 });
+    try damaged.resize(alloc, &damaged_writer.writer, .{ .rows = 4, .cols = 8, .x_pixel = 0, .y_pixel = 0 });
+
+    const initial = [_][]const u8{ "rowzero0", "abcdefgh", "rowtwo22", "rowthree" };
+    writeRows(&full, &initial);
+    writeRows(&damaged, &initial);
+    const wide: Cell = .{ .char = .{ .grapheme = "中", .width = 2 } };
+    full.window().writeCell(1, 1, wide);
+    damaged.window().writeCell(1, 1, wide);
+    try full.render(&full_writer.writer);
+    try damaged.render(&damaged_writer.writer);
+    full_writer.clearRetainingCapacity();
+    damaged_writer.clearRetainingCapacity();
+
+    const narrow = [_][]const u8{ "rowzero0", "aXYdefgh", "rowtwo22", "rowthree" };
+    writeRows(&full, &narrow);
+    writeRows(&damaged, &narrow);
+    try full.render(&full_writer.writer);
+    try damaged.renderDamaged(&damaged_writer.writer, &.{
+        .{ .x = 1, .y = 1, .width = 2, .height = 1 },
+    });
+    try std.testing.expectEqualStrings(full_writer.written(), damaged_writer.written());
+    try std.testing.expect(std.mem.indexOf(u8, damaged_writer.written(), "\x1b[2;2HXY") != null);
+    try std.testing.expect(std.mem.indexOf(u8, damaged_writer.written(), "中") == null);
+    full_writer.clearRetainingCapacity();
+    damaged_writer.clearRetainingCapacity();
+
+    writeRows(&full, &initial);
+    writeRows(&damaged, &initial);
+    full.window().writeCell(1, 1, wide);
+    damaged.window().writeCell(1, 1, wide);
+    try full.render(&full_writer.writer);
+    try damaged.renderDamaged(&damaged_writer.writer, &.{
+        .{ .x = 1, .y = 1, .width = 2, .height = 1 },
+    });
+    try std.testing.expectEqualStrings(full_writer.written(), damaged_writer.written());
+    try std.testing.expect(std.mem.indexOf(u8, damaged_writer.written(), "中") != null);
+}
+
+test "renderDamaged: damage inside an unchanged wide glyph redraws both cells of the change" {
+    const alloc = std.testing.allocator;
+    var env_map = try std.testing.environ.createMap(alloc);
+    defer env_map.deinit();
+    var full = try Vaxis.init(std.testing.io, alloc, &env_map, .{});
+    var damaged = try Vaxis.init(std.testing.io, alloc, &env_map, .{});
+    var full_writer: std.Io.Writer.Allocating = .init(alloc);
+    defer full_writer.deinit();
+    defer full.deinit(alloc, &full_writer.writer);
+    var damaged_writer: std.Io.Writer.Allocating = .init(alloc);
+    defer damaged_writer.deinit();
+    defer damaged.deinit(alloc, &damaged_writer.writer);
+
+    full.state.alt_screen = true;
+    damaged.state.alt_screen = true;
+    try full.resize(alloc, &full_writer.writer, .{ .rows = 2, .cols = 4, .x_pixel = 0, .y_pixel = 0 });
+    try damaged.resize(alloc, &damaged_writer.writer, .{ .rows = 2, .cols = 4, .x_pixel = 0, .y_pixel = 0 });
+
+    const initial = [_][]const u8{ "abcd", "efgh" };
+    writeRows(&full, &initial);
+    writeRows(&damaged, &initial);
+    const wide: Cell = .{ .char = .{ .grapheme = "中", .width = 2 } };
+    full.window().writeCell(0, 0, wide);
+    damaged.window().writeCell(0, 0, wide);
+    try full.render(&full_writer.writer);
+    try damaged.render(&damaged_writer.writer);
+    full_writer.clearRetainingCapacity();
+    damaged_writer.clearRetainingCapacity();
+
+    full.window().writeCell(2, 0, .{ .char = .{ .grapheme = "X", .width = 1 } });
+    damaged.window().writeCell(2, 0, .{ .char = .{ .grapheme = "X", .width = 1 } });
+    try full.render(&full_writer.writer);
+    try damaged.renderDamaged(&damaged_writer.writer, &.{
+        .{ .x = 1, .y = 0, .width = 2, .height = 1 },
+    });
+    try std.testing.expectEqualStrings(full_writer.written(), damaged_writer.written());
+    try std.testing.expect(std.mem.indexOf(u8, damaged_writer.written(), "中") == null);
+    try std.testing.expect(std.mem.indexOf(u8, damaged_writer.written(), "X") != null);
+}
+
+test "renderDamaged: replacing scaled text redraws its footprint" {
+    const alloc = std.testing.allocator;
+    var env_map = try std.testing.environ.createMap(alloc);
+    defer env_map.deinit();
+    var full = try Vaxis.init(std.testing.io, alloc, &env_map, .{});
+    var damaged = try Vaxis.init(std.testing.io, alloc, &env_map, .{});
+    var full_writer: std.Io.Writer.Allocating = .init(alloc);
+    defer full_writer.deinit();
+    defer full.deinit(alloc, &full_writer.writer);
+    var damaged_writer: std.Io.Writer.Allocating = .init(alloc);
+    defer damaged_writer.deinit();
+    defer damaged.deinit(alloc, &damaged_writer.writer);
+
+    try scaledTextTest(&full, alloc, &full_writer, 4, 2);
+    try scaledTextTest(&damaged, alloc, &damaged_writer, 4, 2);
+    const scaled: Cell = .{ .char = .{ .grapheme = "A", .width = 1 }, .scale = .{ .scale = 2 } };
+    full.window().writeCell(0, 0, scaled);
+    damaged.window().writeCell(0, 0, scaled);
+    try full.render(&full_writer.writer);
+    try damaged.render(&damaged_writer.writer);
+    full_writer.clearRetainingCapacity();
+    damaged_writer.clearRetainingCapacity();
+
+    const replaced = [_][]const u8{ "xy", "12" };
+    writeRows(&full, &replaced);
+    writeRows(&damaged, &replaced);
+    try full.render(&full_writer.writer);
+    try damaged.renderDamaged(&damaged_writer.writer, &.{
+        .{ .x = 0, .y = 0, .width = 2, .height = 2 },
+    });
+    try std.testing.expectEqualStrings(full_writer.written(), damaged_writer.written());
+    try std.testing.expect(std.mem.indexOf(u8, damaged_writer.written(), "x") != null);
+    try std.testing.expect(std.mem.indexOf(u8, damaged_writer.written(), "2") != null);
+}
+
+test "renderDamaged: refresh and invalid damage fall back to normal render" {
+    const alloc = std.testing.allocator;
+    var env_map = try std.testing.environ.createMap(alloc);
+    defer env_map.deinit();
+    var full = try Vaxis.init(std.testing.io, alloc, &env_map, .{});
+    var damaged = try Vaxis.init(std.testing.io, alloc, &env_map, .{});
+    var full_writer: std.Io.Writer.Allocating = .init(alloc);
+    defer full_writer.deinit();
+    defer full.deinit(alloc, &full_writer.writer);
+    var damaged_writer: std.Io.Writer.Allocating = .init(alloc);
+    defer damaged_writer.deinit();
+    defer damaged.deinit(alloc, &damaged_writer.writer);
+
+    full.state.alt_screen = true;
+    damaged.state.alt_screen = true;
+    try full.resize(alloc, &full_writer.writer, .{ .rows = 3, .cols = 6, .x_pixel = 0, .y_pixel = 0 });
+    try damaged.resize(alloc, &damaged_writer.writer, .{ .rows = 3, .cols = 6, .x_pixel = 0, .y_pixel = 0 });
+
+    const initial = [_][]const u8{ "abcdef", "ghijkl", "mnopqr" };
+    writeRows(&full, &initial);
+    writeRows(&damaged, &initial);
+    try full.render(&full_writer.writer);
+    try damaged.render(&damaged_writer.writer);
+    full_writer.clearRetainingCapacity();
+    damaged_writer.clearRetainingCapacity();
+
+    const refreshed = [_][]const u8{ "abcdef", "ghIjkl", "mnopqr" };
+    writeRows(&full, &refreshed);
+    writeRows(&damaged, &refreshed);
+    full.queueRefresh();
+    damaged.queueRefresh();
+    try full.render(&full_writer.writer);
+    try damaged.renderDamaged(&damaged_writer.writer, &.{
+        .{ .x = 0, .y = 0, .width = 1, .height = 1 },
+    });
+    try std.testing.expectEqualStrings(full_writer.written(), damaged_writer.written());
+    try std.testing.expect(std.mem.indexOf(u8, damaged_writer.written(), "mnopqr") != null);
+    full_writer.clearRetainingCapacity();
+    damaged_writer.clearRetainingCapacity();
+
+    const changed = [_][]const u8{ "abcdef", "ghIjkl", "mnoXqr" };
+    writeRows(&full, &changed);
+    writeRows(&damaged, &changed);
+    try full.render(&full_writer.writer);
+    try damaged.renderDamaged(&damaged_writer.writer, &.{
+        .{ .x = 1, .y = 2, .width = 2, .height = 1 },
+        .{ .x = 6, .y = 0, .width = 1, .height = 1 },
+    });
+    try std.testing.expectEqualStrings(full_writer.written(), damaged_writer.written());
+    try std.testing.expect(std.mem.indexOf(u8, damaged_writer.written(), "X") != null);
+}
+
+test "renderDamaged: empty damage hints write nothing unless a refresh is pending" {
+    const alloc = std.testing.allocator;
+    var env_map = try std.testing.environ.createMap(alloc);
+    defer env_map.deinit();
+    var vx = try Vaxis.init(std.testing.io, alloc, &env_map, .{});
+    var writer: std.Io.Writer.Allocating = .init(alloc);
+    defer writer.deinit();
+    defer vx.deinit(alloc, &writer.writer);
+
+    vx.state.alt_screen = true;
+    try vx.resize(alloc, &writer.writer, .{ .rows = 3, .cols = 5, .x_pixel = 0, .y_pixel = 0 });
+    const rows = [_][]const u8{ "abcde", "fghij", "klmno" };
+    writeRows(&vx, &rows);
+    try vx.render(&writer.writer);
+    writer.clearRetainingCapacity();
+
+    try vx.renderDamaged(&writer.writer, &.{});
+    try std.testing.expectEqualStrings("", writer.written());
+
+    vx.queueRefresh();
+    try vx.renderDamaged(&writer.writer, &.{});
+    try std.testing.expect(std.mem.indexOf(u8, writer.written(), "abcde") != null);
+    writer.clearRetainingCapacity();
+
+    try vx.renderDamaged(&writer.writer, &.{});
+    try std.testing.expectEqualStrings("", writer.written());
 }
